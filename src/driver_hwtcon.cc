@@ -160,7 +160,19 @@ void nds_hwtcon_sweep(int fd, const struct nds_platform *plat, const uint8_t *or
         nds_wr32(v, OFF_WIDTH, width); nds_wr32(v, OFF_HEIGHT, H);
         nds_wr32(v, OFF_UPDMODE, UPD_PARTIAL);
         if (env->strip_wf) nds_wr32(v, OFF_WAVEFORM, env->strip_wf);
-        if (cfa_skip) nds_wr32(v, plat->flags_off, nds_rd32(v, plat->flags_off) | cfa_skip);
+        // The rightmost strip keeps the colour pass, so the colour buffer holds the new page
+        // where padded reader updates take their unrendered column. Its own such column is
+        // the last one of the sweep.
+        const bool edge = env->cfa_edge && col == N - 1;
+        if (cfa_skip && !edge) nds_wr32(v, plat->flags_off, nds_rd32(v, plat->flags_off) | cfa_skip);
+        if (edge && cfa_skip && nds_verbose_enabled) {
+            static int edge_traced = 0;
+            if (edge_traced < 40) {
+                edge_traced++;
+                NDS_LOG("edge strip #%d colour-processed x=%u..%u flags=0x%x", k + 1, left,
+                        left + width - 1, nds_rd32(v, plat->flags_off));
+            }
+        }
         // The last strip carries Nickel's marker M (the strips ARE the final render); earlier strips
         // get throwaway ephemeral markers.
         const uint32_t mk = last ? M : (*env->ephemeral_marker + (uint32_t)k);

@@ -50,6 +50,7 @@ struct nds_sweep_env {
     bool      rtl;                // already flipped for a backward turn
     bool      wait_complete;      // request completion after each accepted strip
     bool      cfa_skip;           // honoured by hwtcon only
+    bool      cfa_edge;           // hwtcon: colour-process the rightmost strip despite cfa_skip
     uint32_t  strip_wf;           // 0 = keep the turn's own waveform
     int       prewarm_ms;         // cold-wake lead-in threshold; 0 = disabled
     uint64_t  idle_any_us;        // idle since the previous e-ink update of any kind

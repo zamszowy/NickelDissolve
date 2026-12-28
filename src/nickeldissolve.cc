@@ -472,6 +472,7 @@ static int nds_ioctl(int fd, unsigned long request, void *argp, uintptr_t caller
                         env.rtl              = rtl;
                         env.wait_complete    = nds_wait_complete();
                         env.cfa_skip         = nds_cfa_skip();
+                        env.cfa_edge         = nds_panel_is_color();
                         env.strip_wf         = swf;
                         env.prewarm_ms       = nds_prewarm_ms();
                         env.idle_any_us      = nds_turn_idle_any_us;
