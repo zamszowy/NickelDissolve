@@ -3,6 +3,7 @@
 #include <climits>
 #include <cstdint>
 #include <cstring>
+#include <linux/fb.h>
 #include <unistd.h>
 
 #include "config.h"
@@ -12,12 +13,40 @@
 
 // The flags at byte 28 include CFA_SKIP (0x8000) and a separate CFA mode field (0x7f00).
 // The mod waits for submission by default, with no extra delay between strips.
-static const struct nds_platform NDS_HWTCON = {
+static constexpr struct nds_platform NDS_HWTCON = {
     "hwtcon", 0x4024462EUL, 0x40044637UL, 0xC008462FUL, 36, 28, 0x8000UL, 0x7f00UL, false, 0, 32, 0, true
 };
 
 const struct nds_platform *nds_hwtcon_match(unsigned long request) {
     return request == NDS_HWTCON.send ? &NDS_HWTCON : nullptr;
+}
+
+// HWTCON passes an inclusive right edge to a colour renderer that stops
+// before it. Give the renderer one spare column when the framebuffer permits.
+int nds_hwtcon_send_color(int (*send)(int, unsigned long, void *), int fd, void *argp, bool verbose) {
+    const auto &p = NDS_HWTCON;
+    const auto *u = static_cast<const uint8_t *>(argp);
+    if (nds_rd32(u, p.flags_off) & p.cfa_skip)
+        return send(fd, p.send, argp);
+
+    const uint32_t left = nds_rd32(u, OFF_LEFT), width = nds_rd32(u, OFF_WIDTH);
+    const uint32_t top = nds_rd32(u, OFF_TOP), height = nds_rd32(u, OFF_HEIGHT);
+    fb_var_screeninfo screen{};
+    if (!width || !height || send(fd, FBIOGET_VSCREENINFO, &screen) < 0 ||
+        left >= screen.xres || width >= screen.xres - left ||
+        top >= screen.yres || height > screen.yres - top)
+        return send(fd, p.send, argp);
+
+    alignas(uint32_t) uint8_t padded[NDS_HWTCON.size];
+    memcpy(padded, u, sizeof padded);
+    nds_wr32(padded, OFF_WIDTH, width + 1);
+    const int rc = send(fd, p.send, padded);
+    // Rotation can invalidate the extra column before submission.
+    if (rc < 0 && (errno == EBADF || errno == EINVAL))
+        return send(fd, p.send, argp);
+    if (verbose && rc >= 0)
+        NDS_LOG("CFA marker=%u right=%u -> %u", nds_rd32(u, OFF_MARKER), left + width - 1, left + width);
+    return rc;
 }
 
 // Select likely reading updates. Nickel can send separate text and colour regions,

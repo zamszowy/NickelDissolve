@@ -547,6 +547,9 @@ static int nds_ioctl(int fd, unsigned long request, void *argp, uintptr_t caller
         }
     }
 
+    if (real_ioctl && argp && plat && nds_is_hwtcon(plat) && !nds_safety_disabled &&
+        nds_sweep_mode() && nds_reader_is_open() && nds_panel_is_color())
+        return nds_hwtcon_send_color(real_ioctl, fd, argp, nds_verbose_enabled);
     if (real_ioctl)
         return real_ioctl(fd, request, argp);
     if (!nds_safety_disabled) { nds_safety_disabled = true; NDS_LOG("SAFETY: real ioctl NULL"); }

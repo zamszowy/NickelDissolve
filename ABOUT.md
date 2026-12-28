@@ -55,6 +55,12 @@ Kaleido uses a colour filter array (CFA). The mod does not inspect pixels. It sk
 
 This filter can miss colour. In firmware 4.46.23852, one `KoboScreenMTK::handleAutoWfm` path uses a sampled grey test to select 4 or 11 in light mode. The dark branch can select 9 without testing the pixels. Another path chooses 2 or 8 for grey and 10 for colour. Small marks can escape sampling. One page can also have separate text and image updates. If colours look wrong, disable the animation and compare the same page.
 
+### Right edge of colour updates
+
+The colour renderer can leave the last column of an update unchanged. After a sweep, that column can contain an older page. In sweep mode on colour HWTCON panels, NickelDissolve extends Nickel’s colour-processed reader updates one pixel to the right when there is room. The extra column falls outside the intended rectangle and can still show stale pixels. Updates that reach the screen edge and strips with `HWTCON_FLAG_CFA_SKIP` keep their original width.
+
+To check this on a reader, turn several pages of text, then open and dismiss the dictionary. Inspect the right border and the adjacent column for missing or leftover pixels. Repeat with animation disabled. A framebuffer capture can show the intended border even when it is missing on the panel.
+
 ### HWTCON night mode and the first strip
 
 The [Libra Colour driver](#public-sources) starts with waveform-based night mode enabled. It translates the requested ID before it submits the task. While this feature is enabled, translated IDs 8 and 9 select night mode and other IDs clear it. This path leaves framebuffer inversion off. An explicit `HWTCON_SET_NIGHTMODE` command disables waveform-based selection and controls inversion separately. The old light strip request (8) could select driver night mode even on a light page. The new request (4) keeps the usual light text waveform.

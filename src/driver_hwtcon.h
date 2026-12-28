@@ -31,6 +31,7 @@ struct nds_hwtcon_timing {
 };
 
 const struct nds_platform *nds_hwtcon_match(unsigned long request);
+int nds_hwtcon_send_color(int (*send)(int, unsigned long, void *), int fd, void *argp, bool verbose);
 bool        nds_hwtcon_wf_sweepable(uint32_t wf);
 const char *nds_hwtcon_wf_name(uint32_t wf);
 int         nds_hwtcon_trace_wait(int (*real_ioctl)(int, unsigned long, void *), int fd,
