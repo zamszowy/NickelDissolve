@@ -8,6 +8,7 @@ All notable, user-visible changes to NickelDissolve. Release notes are generated
 
 - **Less delay between page turns.** On some Kobos, including the Libra Colour, you could feel a pause after each sweep when flipping through a book quickly.
 - **Light mode now uses the right screen refresh on the Clara Colour and Libra Colour.** In v0.6 and v0.7, the animation could use a Dark Mode refresh even on a white page. Dark Mode itself is unchanged.
+- **No more stray line next to selections and popups on colour Kobos.** After an animated page turn, selecting a word or opening the dictionary could leave a thin dashed line along the right edge of the box, and it stayed after the box closed. NickelDissolve now brings Kobo's colour buffer up to date once the turn settles, or sooner when you start pressing on a word. Confirmed on the Libra Colour.
 - **Your settings are preserved if a change can't be saved.** If NickelDissolve can't read or write your settings file, the animation switch still works, but the change only lasts until you restart.
 
 ### Device support

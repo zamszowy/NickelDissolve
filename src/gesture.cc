@@ -72,6 +72,12 @@ void finish_gesture(int x, int y) {
     }
 }
 
+// A finger resting where it went down may be the start of a long-press.
+void note_move(int x, int y) {
+    const int dx = x - g_press_x, dy = y - g_press_y;
+    if (dx * dx + dy * dy > NDS_SWIPE_DIST_PX * NDS_SWIPE_DIST_PX) nds_cfa_refresh_touch(false);
+}
+
 class NdsGestureFilter final : public QObject {
 public:
     bool eventFilter(QObject *obj, QEvent *ev) override {
@@ -86,11 +92,18 @@ public:
             const QMouseEvent *me = static_cast<QMouseEvent *>(ev);
             g_press_x = me->globalX(); g_press_y = me->globalY();
             note_press("mouse");
+            nds_cfa_refresh_touch(true);
+            break;
+        }
+        case QEvent::MouseMove: {
+            const QMouseEvent *me = static_cast<QMouseEvent *>(ev);
+            if (me->buttons()) note_move(me->globalX(), me->globalY());
             break;
         }
         case QEvent::MouseButtonRelease: {
             const QMouseEvent *me = static_cast<QMouseEvent *>(ev);
             finish_gesture(me->globalX(), me->globalY());
+            nds_cfa_refresh_touch(false);
             break;
         }
         case QEvent::TouchBegin: {
@@ -100,6 +113,15 @@ public:
                 g_press_x = (int)p.x(); g_press_y = (int)p.y();
             }
             note_press("touch");
+            nds_cfa_refresh_touch(true);
+            break;
+        }
+        case QEvent::TouchUpdate: {
+            const QTouchEvent *te = static_cast<QTouchEvent *>(ev);
+            if (!te->touchPoints().isEmpty()) {
+                const QPointF p = te->touchPoints().first().screenPos();
+                note_move((int)p.x(), (int)p.y());
+            }
             break;
         }
         case QEvent::TouchEnd: {
@@ -108,6 +130,7 @@ public:
                 const QPointF p = te->touchPoints().first().screenPos();
                 finish_gesture((int)p.x(), (int)p.y());
             }
+            nds_cfa_refresh_touch(false);
             break;
         }
         case QEvent::KeyPress:

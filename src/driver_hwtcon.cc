@@ -162,3 +162,16 @@ void nds_hwtcon_sweep(int fd, const struct nds_platform *plat, const uint8_t *or
     if (!m_ok) env->real_ioctl(fd, plat->send, (void *)orig);
     *env->ephemeral_marker += (uint32_t)N;
 }
+
+// Resend a swept region with its original flags, so the CFA pass runs over it again.
+// Partial mode leaves the pixels that already show this page alone.
+int nds_hwtcon_cfa_refresh(int (*real_ioctl)(int, unsigned long, void *), int fd,
+                           const struct nds_platform *plat, const uint8_t *orig, uint32_t wf, uint32_t marker) {
+    uint8_t v[64];
+    if (!real_ioctl || !plat || !orig || plat->size > sizeof(v)) return -1;
+    memcpy(v, orig, plat->size);
+    nds_wr32(v, OFF_UPDMODE, UPD_PARTIAL);
+    nds_wr32(v, OFF_WAVEFORM, wf);
+    nds_wr32(v, OFF_MARKER, marker);
+    return real_ioctl(fd, plat->send, v);
+}

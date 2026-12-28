@@ -38,6 +38,9 @@ int         nds_hwtcon_trace_wait(int (*real_ioctl)(int, unsigned long, void *),
 void        nds_hwtcon_sweep(int fd, const struct nds_platform *plat, const uint8_t *orig,
                              const struct nds_sweep_env *env, uintptr_t caller,
                              struct nds_hwtcon_timing *timing);
+int         nds_hwtcon_cfa_refresh(int (*real_ioctl)(int, unsigned long, void *), int fd,
+                                   const struct nds_platform *plat, const uint8_t *orig,
+                                   uint32_t wf, uint32_t marker);
 
 #ifdef __cplusplus
 }

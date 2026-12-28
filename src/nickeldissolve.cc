@@ -16,6 +16,8 @@
 #include <QGuiApplication>
 #include <QScreen>
 #include <QSize>
+#include <QThread>
+#include <QTimer>
 #include <time.h>
 #include <sys/time.h>
 #include <sys/stat.h>
@@ -288,6 +290,8 @@ static bool nds_animate_tap()    { return nds_global_config_bool("nds_animate_on
 static bool nds_animate_button() { return nds_global_config_bool("nds_animate_on_button", true); }
 // HWTCON only. The waveform filter cannot guarantee the region contains no colour.
 static bool nds_cfa_skip()    { return nds_global_config_bool("nds_debug_cfa_skip", true); }
+// HWTCON colour panels only. Rerun the CFA pass over a swept page once the panel is idle.
+static bool nds_cfa_refresh() { return nds_global_config_bool("nds_debug_cfa_refresh", true); }
 // Force the WHOLE device to greyscale: OR HWTCON_FLAG_CFA_SKIP into every hwtcon update (menus,
 // home, covers, reading), so the panel's colour pass is skipped everywhere. A debugging /
 // full-B&W-mode switch, independent of the animation. No-op on mono/i.MX. See nds_force_bw use.
@@ -334,6 +338,174 @@ static void nds_log_new_request(unsigned long request) {
             request & 0xFFUL, (request >> 16) & 0x3FFFUL, (request >> 30) & 3UL);
 }
 
+// ---- colour buffer refresh (HWTCON colour panels) ---------------------------------------
+// Kobo's CFA pass never renders the last column of a colour-processed update. The driver takes
+// that column from its colour buffer instead. Strips skip the CFA pass, so after a sweep the
+// buffer still holds an older page, and the next selection or popup shows one column of it at
+// its right edge. Once the strips have finished, resend the swept region with Nickel's flags so
+// the buffer matches a stock turn. The page is already on screen, so the partial update leaves
+// the pixels alone, but the panel still drives the region for about 0.35 s.
+// - Refresh once the panel has been quiet for a while. While pages are being flipped, wait for
+//   twice the recent pace, so a steady rhythm does not land the next turn on a refresh.
+// - A finger resting on the page may start a long-press, which selects a word. Refresh as soon
+//   as the strips are done (about 0.5 s after the sweep), before the selection appears.
+// - Only refresh the page as the sweep left it. Any other update first cancels the refresh: a
+//   popup copied into the buffer would leave its own edge behind once it closes.
+// - An update that arrives while the refresh is being driven waits for it. A collision would
+//   flash a selection or redraw strips with the old buffer's seams.
+// The timer, the gesture filter and the hook all run on the UI thread, which also draws the
+// framebuffer.
+#define NDS_CFA_REFRESH_QUIET_MS  1000   // after a turn at reading pace
+#define NDS_CFA_REFRESH_PACE_MS   2000   // turns closer than this count as flipping
+#define NDS_CFA_REFRESH_HOLD_MS    300   // a finger resting this long may be a long-press
+#define NDS_CFA_REFRESH_STRIPS_MS  500   // the last strip has finished by then
+#define NDS_CFA_REFRESH_SETTLE_MS 1000   // a refresh older than this has finished
+static struct {
+    bool pending;
+    int fd;
+    const struct nds_platform *plat;
+    uint32_t strip_wf;
+    uint8_t update[64];
+    uint64_t armed_us;         // end of the last sweep
+    uint32_t quiet_ms;
+    bool touch;                // a finger rests where it went down
+    uint64_t touch_us;
+    uint32_t inflight;         // marker of the last refresh, 0 once something waited for it
+    uint64_t inflight_us;
+} nds_cfa;
+static QTimer *nds_cfa_timer = nullptr;
+
+static bool nds_on_ui_thread() {
+    QCoreApplication *app = QCoreApplication::instance();
+    return app && QThread::currentThread() == app->thread();
+}
+
+// Milliseconds until the refresh may go out, 0 if it may go now.
+static uint32_t nds_cfa_refresh_due_ms() {
+    const uint64_t now = nds_now_us();
+    const uint64_t quiet_ms = (now - nds_last_send_us) / 1000ull;
+    if (nds_cfa.touch) {
+        const uint64_t held_ms = (now - nds_cfa.touch_us) / 1000ull;
+        const uint64_t a = held_ms < NDS_CFA_REFRESH_HOLD_MS ? NDS_CFA_REFRESH_HOLD_MS - held_ms : 0;
+        const uint64_t b = quiet_ms < NDS_CFA_REFRESH_STRIPS_MS ? NDS_CFA_REFRESH_STRIPS_MS - quiet_ms : 0;
+        return (uint32_t)(a > b ? a : b);
+    }
+    return quiet_ms < nds_cfa.quiet_ms ? (uint32_t)(nds_cfa.quiet_ms - quiet_ms) : 0;
+}
+
+static void nds_cfa_refresh_fire() {
+    if (!nds_cfa.pending) return;
+    const uint32_t due_ms = nds_cfa_refresh_due_ms();
+    if (due_ms) { nds_cfa_timer->start((int)due_ms + 1); return; }
+    nds_cfa.pending = false;
+    if (!real_ioctl || nds_safety_disabled || nds_off() || nds_force_bw()) return;
+
+    // Light pages get GL16, which drives no pixel that already shows the page. Dark pages keep
+    // the strip waveform: the driver selects night mode for IDs 8 and 9 and clears it for others.
+    uint32_t wf = nds_cfa.strip_wf;
+    if (wf == WF_GLR16 || wf == 0) wf = WF_GL16;
+    const uint32_t marker = nds_ephemeral_marker++;
+    const uint64_t quiet_ms = (nds_now_us() - nds_last_send_us) / 1000ull;
+    const int saved = errno;
+    const int rc = nds_hwtcon_cfa_refresh(real_ioctl, nds_cfa.fd, nds_cfa.plat, nds_cfa.update, wf, marker);
+    errno = saved;
+    nds_last_send_us = nds_now_us();
+    if (rc >= 0) { nds_cfa.inflight = marker; nds_cfa.inflight_us = nds_last_send_us; }
+    static int n = 0;
+    if (nds_verbose_enabled && n < 200) {
+        n++;
+        NDS_LOG("cfa-refresh: marker=%u wf=%u(%s) rc=%d after %s, quiet_ms=%llu/%u", marker, wf,
+                nds_hwtcon_wf_name(wf), rc, nds_cfa.touch ? "a resting finger" : "the timer",
+                (unsigned long long)quiet_ms, nds_cfa.touch ? NDS_CFA_REFRESH_STRIPS_MS : nds_cfa.quiet_ms);
+    }
+}
+
+static void nds_cfa_refresh_schedule() {
+    if (!nds_cfa.pending || !nds_cfa_timer) return;
+    nds_cfa_timer->start((int)nds_cfa_refresh_due_ms() + 1);
+}
+
+void nds_cfa_refresh_touch(bool resting) {
+    if (resting == nds_cfa.touch) return;
+    nds_cfa.touch = resting;
+    if (resting) nds_cfa.touch_us = nds_now_us();
+    nds_cfa_refresh_schedule();
+}
+
+// After a sweep whose strips skipped the CFA pass that Nickel's update asked for.
+static void nds_cfa_refresh_arm(int fd, const struct nds_platform *plat, const uint8_t *orig, uint32_t strip_wf) {
+    if (!plat->cfa_skip || !nds_cfa_skip() || !nds_cfa_refresh() || !nds_panel_is_color() ||
+        (nds_rd32(orig, plat->flags_off) & plat->cfa_skip) || plat->size > sizeof(nds_cfa.update))
+        return;
+    if (!nds_on_ui_thread()) {
+        static int n = 0;
+        if (nds_verbose_enabled && n < 5) { n++; NDS_LOG("cfa-refresh: sweep off the UI thread, not scheduled"); }
+        return;
+    }
+    if (!nds_cfa_timer) {
+        nds_cfa_timer = new QTimer();
+        nds_cfa_timer->setSingleShot(true);
+        QObject::connect(nds_cfa_timer, &QTimer::timeout, nds_cfa_refresh_fire);
+    }
+    const uint64_t now = nds_now_us();
+    const uint64_t pace_ms = nds_cfa.armed_us ? (now - nds_cfa.armed_us) / 1000ull : ~0ull;
+    nds_cfa.armed_us = now;
+    nds_cfa.quiet_ms = NDS_CFA_REFRESH_QUIET_MS;
+    if (pace_ms < NDS_CFA_REFRESH_PACE_MS && 2 * pace_ms > nds_cfa.quiet_ms) nds_cfa.quiet_ms = (uint32_t)(2 * pace_ms);
+    nds_cfa.pending  = true;
+    nds_cfa.fd       = fd;
+    nds_cfa.plat     = plat;
+    nds_cfa.strip_wf = strip_wf;
+    memcpy(nds_cfa.update, orig, plat->size);
+    nds_cfa_refresh_schedule();
+}
+
+// Every SEND through the hook, before anything else touches the panel.
+static void nds_cfa_refresh_before_send(int fd, const struct nds_platform *plat, const uint8_t *u) {
+    if (!nds_cfa.plat || plat != nds_cfa.plat || !nds_on_ui_thread()) return;
+    if (nds_cfa.inflight) {
+        // Only this hook waits on the refresh marker, and only once. Two waiters on one marker
+        // are unsafe in the Libra Colour driver.
+        const uint32_t marker = nds_cfa.inflight;
+        const uint64_t age_us = nds_now_us() - nds_cfa.inflight_us;
+        nds_cfa.inflight = 0;
+        if (age_us < NDS_CFA_REFRESH_SETTLE_MS * 1000ull && real_ioctl) {
+            uint32_t md[2] = { marker, 0 };
+            const int saved = errno;
+            const uint64_t t0 = nds_now_us();
+            const int rc = real_ioctl(fd, plat->wait_cmpl, md);
+            const uint64_t waited_us = nds_now_us() - t0;
+            errno = saved;
+            static int n = 0;
+            if (nds_verbose_enabled && n < 100) {
+                n++;
+                NDS_LOG("cfa-refresh: marker=%u sent %llums ago, waited %lluus rc=%d before marker=%u", marker,
+                        (unsigned long long)(age_us / 1000ull), (unsigned long long)waited_us, rc,
+                        nds_rd32(u, OFF_MARKER));
+            }
+        }
+    }
+    if (nds_verbose_enabled && nds_cfa.touch) {
+        static int n = 0;
+        if (n < 60) {
+            n++;
+            NDS_LOG("cfa-refresh: marker=%u arrived %llums after the finger went down", nds_rd32(u, OFF_MARKER),
+                    (unsigned long long)((nds_now_us() - nds_cfa.touch_us) / 1000ull));
+        }
+    }
+    if (!nds_cfa.pending) return;
+    nds_cfa.pending = false;
+    if (nds_verbose_enabled) {
+        static int n = 0;
+        if (n < 100) {
+            n++;
+            NDS_LOG("cfa-refresh: marker=%u region=(t%u,l%u,%ux%u) arrived first, %llums after the sweep",
+                    nds_rd32(u, OFF_MARKER), nds_rd32(u, OFF_TOP), nds_rd32(u, OFF_LEFT), nds_rd32(u, OFF_WIDTH),
+                    nds_rd32(u, OFF_HEIGHT), (unsigned long long)((nds_now_us() - nds_cfa.armed_us) / 1000ull));
+        }
+    }
+}
+
 // ---- ioctl hook -------------------------------------------------------------------------
 static int nds_ioctl(int fd, unsigned long request, void *argp, uintptr_t caller) {
     const struct nds_platform *plat = nds_match(request);
@@ -342,6 +514,8 @@ static int nds_ioctl(int fd, unsigned long request, void *argp, uintptr_t caller
     // Idle tracking: record the gap before every e-ink SEND since the previous update of any kind
     // (footer/clock keep the controller warm). This gates the cold-wake mitigations (prewarm sliver,
     // cold-skip). Our own sweep strips bypass this hook, so the caller re-anchors nds_last_send_us.
+    if (plat && argp && request == plat->send && nds_is_hwtcon(plat))
+        nds_cfa_refresh_before_send(fd, plat, (const uint8_t *)argp);
     if (plat && argp && request == plat->send) {
         uint64_t now_us = nds_now_us();
         nds_turn_idle_any_us = nds_last_send_us ? (now_us - nds_last_send_us) : 0;
@@ -485,6 +659,7 @@ static int nds_ioctl(int fd, unsigned long request, void *argp, uintptr_t caller
                         const uint64_t took = nds_now_us() - t0;
                         nds_last_send_us = nds_now_us();   // strips bypassed this hook; re-anchor idle
                         nds_note_band_time(env.bands, took, timing);
+                        if (nds_is_hwtcon(plat)) nds_cfa_refresh_arm(fd, plat, u, swf);
                     }
                     return 0;   // the sweep handles any retry of the original request
                 }
@@ -615,12 +790,13 @@ static int nds_init() {
     bool gf = nds_gesture_filter_install();
     const char *scfg = nds_global_config_get("nds_strips");
     NDS_LOG("startup: mode=%s strips=%s dir=%s delay=%s animate(swipe/tap/button)=%d/%d/%d gesture_filter=%d verbose=%d "
-            "| debug: strip_wf=%u(0=auto) wait=%s cfa_skip=%d force_bw=%d sweep_any_wf=%d",
+            "| debug: strip_wf=%u(0=auto) wait=%s cfa_skip=%d cfa_refresh=%d force_bw=%d sweep_any_wf=%d",
             nds_off() ? "off" : (nds_sweep_mode() ? "SWEEP" : "observe"), (scfg && *scfg) ? scfg : "auto(by panel)",
             nds_rtl() ? "R->L" : "L->R", (dcfg && *dcfg) ? dcfg : "auto(per-platform)",
             nds_animate_swipe(), nds_animate_tap(), nds_animate_button(), gf, nds_verbose_enabled,
             nds_strip_wf(), nds_wait_complete() ? "complete" : "submission",
-            nds_cfa_skip(), nds_force_bw(), nds_global_config_bool("nds_debug_sweep_any_waveform", false));
+            nds_cfa_skip(), nds_cfa_refresh(), nds_force_bw(),
+            nds_global_config_bool("nds_debug_sweep_any_waveform", false));
     return 0;
 }
 static bool nds_del(const char *p) { return access(p, F_OK) != 0 ? true : nh_delete_file(p); }

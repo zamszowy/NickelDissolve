@@ -37,4 +37,8 @@ long nds_gesture_seq(void);
 // filter tracks it from the ReadingView widget's Show/Hide events. Safe to call from any thread.
 int nds_reader_is_open(void);
 
+// Defined in nickeldissolve.cc. The filter reports a finger going down (true), and lifting or
+// moving away (false). Call it on the UI thread only.
+void nds_cfa_refresh_touch(bool resting);
+
 #endif
